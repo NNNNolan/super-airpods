@@ -12,21 +12,55 @@ type Readings = [std::io::Result<Option<String>>; ROLES.len()];
 enum RoleState {
     #[default]
     Unmanaged,
-    /// The endpoint this guard most recently selected and whether it is still available.
-    Managed { endpoint: String, available: bool },
-    /// The user chose another default while the virtual endpoint was still active.
+    /// Windows may leave the first fallback selected even after the mic comes back.
+    Managed { endpoint: String, available: bool, fallback: Option<String> },
+    /// Leave this role to the user until the next attachment or opt-in.
     UserSelected,
 }
 
 type States = [RoleState; ROLES.len()];
+
+impl RoleState {
+    fn managed(endpoint: &str) -> Self {
+        Self::Managed { endpoint: endpoint.to_owned(), available: true, fallback: None }
+    }
+
+    /// A change away from a still-usable default takes precedence over our next write.
+    fn manual_choice(
+        &self,
+        previous: Option<&str>,
+        current: Option<&str>,
+        mut active: impl FnMut(&str) -> std::io::Result<bool>,
+    ) -> std::io::Result<bool> {
+        let Some(now) = current else { return Ok(false) };
+        let expected = match self {
+            Self::Unmanaged => previous,
+            Self::UserSelected => return Ok(true),
+            Self::Managed { endpoint, .. } if now == endpoint => return Ok(false),
+            Self::Managed { fallback: Some(id), .. } => Some(id.as_str()),
+            Self::Managed { endpoint, available: true, .. } => Some(endpoint.as_str()),
+            Self::Managed { .. } => None,
+        };
+        match expected {
+            Some(id) if now != id => active(id),
+            _ => Ok(false),
+        }
+    }
+}
 
 /// Capture all roles together. Windows can change more than one role in a single write.
 fn defaults() -> Readings {
     ROLES.map(audio::default_input)
 }
 
-fn role_index(role: ERole) -> Option<usize> {
-    ROLES.iter().position(|candidate| *candidate == role)
+/// Detach consumes the guard. Retry once with a fresh snapshot in case another role
+/// changed while Windows was settling.
+fn restore_readings(mut read: impl FnMut(ERole) -> std::io::Result<Option<String>>) -> Readings {
+    let current = ROLES.map(&mut read);
+    let Some(error) = current.iter().find_map(|result| result.as_ref().err()) else { return current };
+    log::warn!("default input: retrying restore snapshot after read error: {error}");
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    ROLES.map(read)
 }
 
 /// One guard per attached pair. Dropping it on detach, mic disable or app exit restores
@@ -57,8 +91,9 @@ impl DefaultInput {
         input_changed(&mut self.states, role, endpoint);
     }
 
-    /// A notification reported the endpoint gone before Windows selected its fallback.
-    pub fn endpoint_unavailable(&mut self, endpoint: &str) { endpoint_unavailable(&mut self.states, endpoint); }
+    pub fn endpoint_state_changed(&mut self, endpoint: &str, active: bool) {
+        endpoint_state_changed(&mut self.states, endpoint, active);
+    }
 
     /// Called at attach and on the mixer's endpoint notifications. A late or renamed USB
     /// endpoint can appear at any time. Never reselect the same one over a user's choice.
@@ -84,20 +119,32 @@ impl DefaultInput {
 }
 
 fn input_changed(states: &mut States, role: ERole, endpoint: Option<&str>) {
-    let Some(i) = role_index(role) else { return };
-    let RoleState::Managed { endpoint: old, available: true } = &states[i] else { return };
-    if endpoint.is_some_and(|new| new != old.as_str()) {
+    let Some(new) = endpoint else { return };
+    let Some(i) = ROLES.iter().position(|candidate| *candidate == role) else { return };
+    let RoleState::Managed { endpoint: old, available, fallback } = &mut states[i] else { return };
+    if new == old {
+        *available = true;
+        *fallback = None;
+        return;
+    }
+    // A subsequent change may be a replacement mic. Compare with the first fallback
+    // once follow() knows the new mic ID, or on detach if that happens first.
+    if fallback.is_some() { return; }
+    if *available {
         log::info!("default input: keeping the user-selected {role:?} input");
         states[i] = RoleState::UserSelected;
+    } else {
+        *fallback = Some(new.to_owned());
     }
 }
 
-fn endpoint_unavailable(states: &mut States, endpoint: &str) {
+fn endpoint_state_changed(states: &mut States, endpoint: &str, active: bool) {
     for state in states {
-        if let RoleState::Managed { endpoint: current, available } = state
-            && current == endpoint
-        {
-            *available = false;
+        let RoleState::Managed { endpoint: target, available, fallback } = state else { continue };
+        if target == endpoint {
+            *available = active;
+        } else if !active && fallback.as_deref() == Some(endpoint) {
+            *fallback = None;
         }
     }
 }
@@ -119,48 +166,30 @@ fn switch(
                 continue;
             }
         };
-        if let RoleState::Managed { endpoint: old, available } = &states[i] {
-            let old = old.clone();
-            let available = *available;
-            if let Some(now) = reading {
-                if now == old {
-                    if old == endpoint {
-                        states[i] = RoleState::Managed { endpoint: old, available: true };
-                        continue;
-                    }
-                } else if available {
-                    match active(&old) {
-                        Ok(true) => {
-                            log::info!("default input: keeping the user-selected {role:?} input");
-                            states[i] = RoleState::UserSelected;
-                            continue;
-                        }
-                        Ok(false) => {
-                            if let RoleState::Managed { available, .. } = &mut states[i] {
-                                *available = false;
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!("default input: checking {role:?} for a user change failed: {e}");
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
         // A default missing during USB arrival may have become readable since capture.
         if previous[i].is_none() {
             let Some(now) = reading else { continue };
             previous[i] = Some(now.to_owned());
         }
         if reading != Some(endpoint) {
+            match states[i].manual_choice(previous[i].as_deref(), reading, &mut active) {
+                Ok(true) => {
+                    states[i] = RoleState::UserSelected;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("default input: checking {role:?} for a user change failed: {e}");
+                    continue;
+                }
+            }
             if let Err(e) = set(role, endpoint) {
                 log::warn!("default input: switching {role:?} failed: {e}");
                 continue;
             }
             log::info!("default input: {role:?} -> {endpoint}");
         }
-        states[i] = RoleState::Managed { endpoint: endpoint.to_owned(), available: true };
+        states[i] = RoleState::managed(endpoint);
     }
 }
 
@@ -172,10 +201,10 @@ fn restore_ids<'a>(
     current: &Readings,
     active: impl Fn(&str) -> std::io::Result<bool>,
 ) -> [Option<&'a str>; ROLES.len()] {
-    let available = |id: &str| active(id).inspect_err(|e| log::warn!("default input: checking {id} failed: {e}")).ok();
+    let available = |id: &str| active(id).inspect_err(|e| log::warn!("default input: checking {id} failed: {e}"));
     std::array::from_fn(|i| {
         let saved = previous[i].as_deref()?;
-        let RoleState::Managed { endpoint: target, available: target_available } = &states[i] else { return None };
+        let RoleState::Managed { endpoint: target, .. } = &states[i] else { return None };
         let target = target.as_str();
         let now = match &current[i] {
             Ok(id) => id.as_deref(),
@@ -185,14 +214,8 @@ fn restore_ids<'a>(
             }
         };
         if saved == target || now == Some(saved) { return None; }
-        if let Some(now) = now
-            && now != target
-            && *target_available
-            && available(target)?
-        {
-            return None;
-        }
-        if !available(saved)? {
+        if states[i].manual_choice(Some(saved), now, available).ok()? { return None; }
+        if !available(saved).ok()? {
             log::info!("default input: previous {:?} input is unavailable", ROLES[i]);
             return None;
         }
@@ -203,7 +226,7 @@ fn restore_ids<'a>(
 impl Drop for DefaultInput {
     fn drop(&mut self) {
         if self.states.iter().all(|state| !matches!(state, RoleState::Managed { .. })) { return; }
-        let current = defaults();
+        let current = restore_readings(audio::default_input);
         let restore = restore_ids(&self.previous, &self.states, &current, audio::input_active);
         for (i, id) in restore.into_iter().enumerate() {
             let Some(id) = id else { continue };
@@ -222,13 +245,7 @@ mod tests {
 
     fn ids(values: [&str; 3]) -> Defaults { values.map(|v| (!v.is_empty()).then(|| v.to_owned())) }
     fn reads(values: [&str; 3]) -> Readings { values.map(|v| Ok((!v.is_empty()).then(|| v.to_owned()))) }
-    fn managed(values: [&str; 3]) -> States {
-        values.map(|v| {
-            (!v.is_empty())
-                .then(|| RoleState::Managed { endpoint: v.to_owned(), available: true })
-                .unwrap_or_default()
-        })
-    }
+    fn managed(values: [&str; 3]) -> States { values.map(RoleState::managed) }
 
     #[test]
     fn restores_every_role_still_on_the_virtual_mic() {
@@ -250,11 +267,7 @@ mod tests {
         let mut states = managed(["mic"; 3]);
         let current = reads(["mic", "usb", "mic"]);
         switch(&mut previous, &mut states, "mic", &current, |_| Ok(true), |_, _| panic!("reselected the mic"));
-        assert_eq!(states, [
-            RoleState::Managed { endpoint: "mic".into(), available: true },
-            RoleState::UserSelected,
-            RoleState::Managed { endpoint: "mic".into(), available: true },
-        ]);
+        assert_eq!(states, [RoleState::managed("mic"), RoleState::UserSelected, RoleState::managed("mic")]);
         assert_eq!(restore_ids(&previous, &states, &current, |_| Ok(true)), [Some("a"), None, Some("c")]);
     }
 
@@ -355,7 +368,7 @@ mod tests {
         for role in ROLES {
             input_changed(&mut states, role, Some("usb"));
         }
-        endpoint_unavailable(&mut states, "buds");
+        endpoint_state_changed(&mut states, "buds", false);
         assert_eq!(states, [RoleState::UserSelected, RoleState::UserSelected, RoleState::UserSelected]);
         assert_eq!(restore_ids(&previous, &states, &reads(["usb"; 3]), |id| Ok(id != "buds")), [None; 3]);
     }
@@ -364,14 +377,98 @@ mod tests {
     fn a_fallback_after_removal_still_restores_the_saved_inputs() {
         let previous = ids(["laptop"; 3]);
         let mut states = managed(["buds"; 3]);
-        endpoint_unavailable(&mut states, "buds");
+        endpoint_state_changed(&mut states, "buds", false);
         for role in ROLES {
             input_changed(&mut states, role, Some("other"));
         }
         assert!(states.iter().all(|state| matches!(
             state,
-            RoleState::Managed { endpoint, available: false } if endpoint == "buds"
+            RoleState::Managed { endpoint, available: false, .. } if endpoint == "buds"
         )));
         assert_eq!(restore_ids(&previous, &states, &reads(["other"; 3]), |id| Ok(id != "buds")), [Some("laptop"); 3]);
+    }
+
+    #[test]
+    fn a_manual_choice_while_waiting_for_the_mic_wins_only_for_that_role() {
+        let mut previous = ids(["laptop"; 3]);
+        let mut states = States::default();
+        input_changed(&mut states, eCommunications, Some("usb"));
+        let mut writes = Vec::new();
+        switch(&mut previous, &mut states, "buds", &reads(["buds", "laptop", "usb"]), |_| Ok(true), |role, _| {
+            writes.push(role);
+            Ok(())
+        });
+        assert_eq!(writes, [eMultimedia]);
+        assert_eq!(restore_ids(&previous, &states, &reads(["buds", "buds", "usb"]), |_| Ok(true)), [Some("laptop"), Some("laptop"), None]);
+    }
+
+    #[test]
+    fn a_manual_choice_after_windows_falls_back_survives_detach() {
+        let previous = ids(["laptop"; 3]);
+        let mut states = managed(["buds"; 3]);
+        endpoint_state_changed(&mut states, "buds", false);
+        for role in ROLES {
+            input_changed(&mut states, role, Some("fallback"));
+        }
+        input_changed(&mut states, eCommunications, Some("usb"));
+        let current = reads(["fallback", "fallback", "usb"]);
+        assert_eq!(restore_ids(&previous, &states, &current, |id| Ok(id != "buds")), [Some("laptop"), Some("laptop"), None]);
+    }
+
+    #[test]
+    fn losing_the_fallback_allows_windows_to_pick_another_one() {
+        let previous = ids(["laptop"; 3]);
+        let mut states = managed(["buds"; 3]);
+        endpoint_state_changed(&mut states, "buds", false);
+        input_changed(&mut states, eConsole, Some("dock"));
+        endpoint_state_changed(&mut states, "dock", false);
+        input_changed(&mut states, eConsole, Some("other"));
+        endpoint_state_changed(&mut states, "dock", true);
+        let current = reads(["other", "laptop", "laptop"]);
+        assert_eq!(restore_ids(&previous, &states, &current, |id| Ok(id != "buds")), [Some("laptop"), None, None]);
+    }
+
+    #[test]
+    fn reactivated_mic_respects_a_manual_choice_before_the_list_refreshes() {
+        let mut previous = ids(["laptop"; 3]);
+        let mut states = managed(["buds"; 3]);
+        endpoint_state_changed(&mut states, "buds", false);
+        for role in ROLES {
+            input_changed(&mut states, role, Some("fallback"));
+            input_changed(&mut states, role, Some("buds"));
+        }
+        input_changed(&mut states, eCommunications, Some("usb"));
+        let current = reads(["buds", "buds", "usb"]);
+        switch(&mut previous, &mut states, "buds", &current, |_| Ok(true), |_, _| panic!("overwrote USB"));
+        assert_eq!(states[2], RoleState::UserSelected);
+    }
+
+    #[test]
+    fn reactivation_without_a_default_notification_protects_a_new_choice() {
+        let previous = ids(["laptop"; 3]);
+        let mut states = managed(["buds"; 3]);
+        endpoint_state_changed(&mut states, "buds", false);
+        endpoint_state_changed(&mut states, "buds", true);
+        input_changed(&mut states, eCommunications, Some("usb"));
+        endpoint_state_changed(&mut states, "buds", false);
+        let current = reads(["other", "other", "usb"]);
+        assert_eq!(restore_ids(&previous, &states, &current, |id| Ok(id != "buds")), [Some("laptop"), Some("laptop"), None]);
+    }
+
+    #[test]
+    fn detach_retries_once_and_respects_changes_during_the_retry() {
+        let mut attempts = [0; 3];
+        let current = restore_readings(|role| {
+            let count = &mut attempts[role.0 as usize];
+            *count += 1;
+            if role == eCommunications || (role == eConsole && *count == 1) {
+                return Err(std::io::Error::other("read failed"));
+            }
+            if role == eMultimedia && *count == 2 { return Ok(Some("usb".into())); }
+            Ok(Some("buds".into()))
+        });
+        assert_eq!(attempts, [2, 2, 2]);
+        let previous = ids(["laptop"; 3]);
+        assert_eq!(restore_ids(&previous, &managed(["buds"; 3]), &current, |_| Ok(true)), [Some("laptop"), None, None]);
     }
 }

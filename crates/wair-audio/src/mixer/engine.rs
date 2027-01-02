@@ -41,8 +41,8 @@ pub(crate) enum EngineEvent<'a> {
     DevicesChanged,
     /// Windows selected another default capture endpoint for one speech role.
     DefaultInputChanged { role: ERole, endpoint: Option<&'a str> },
-    /// A capture endpoint left the active state before Windows selected its fallback.
-    EndpointUnavailable(&'a str),
+    /// Forward both transitions before scheduling the coalesced device-list refresh.
+    EndpointState { endpoint: &'a str, active: bool },
     /// A source no longer exists in Windows and was dropped.
     SourceGone(&'a str),
 }
@@ -224,13 +224,13 @@ impl Client {
 
 impl IMMNotificationClient_Impl for Client_Impl {
     fn OnDeviceStateChanged(&self, id: &PCWSTR, state: DEVICE_STATE) -> Result<()> {
-        if state != DEVICE_STATE_ACTIVE
-            && !id.0.is_null()
+        // SAFETY: Windows keeps the NUL-terminated ID alive during the callback.
+        if !id.is_null()
             && let Ok(id) = unsafe { id.to_string() }
             && !id.is_empty()
             && let Some(s) = self.0.upgrade()
         {
-            s.notify(EngineEvent::EndpointUnavailable(&id));
+            s.notify(EngineEvent::EndpointState { endpoint: &id, active: state == DEVICE_STATE_ACTIVE });
         }
         self.changed();
         Ok(())
@@ -245,6 +245,9 @@ impl IMMNotificationClient_Impl for Client_Impl {
         let Some(s) = self.0.upgrade() else { return Ok(()) };
         // SAFETY: a NUL-terminated string valid during the call.
         let id = unsafe { id.to_string() }.unwrap_or_default();
+        if !id.is_empty() {
+            s.notify(EngineEvent::EndpointState { endpoint: &id, active: false });
+        }
         let removed = {
             let mut c = lock(&s.config);
             let i = c.sources.iter().position(|e| e.id == id);
@@ -254,9 +257,6 @@ impl IMMNotificationClient_Impl for Client_Impl {
             s.kick(&mut c);
             i.is_some()
         };
-        if !id.is_empty() {
-            s.notify(EngineEvent::EndpointUnavailable(&id));
-        }
         if removed {
             s.notify(EngineEvent::SourceGone(&id));
         }

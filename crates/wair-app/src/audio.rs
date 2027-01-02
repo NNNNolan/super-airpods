@@ -210,7 +210,6 @@ impl Media {
         let inputs = tx.clone();
         let mixer = Mixer::new(profile, Arc::new(Pairs), Some(mic.clone() as Arc<dyn MicFeed>), move |event| {
             let _ = inputs.send(Feed::Mixer(event));
-            mark();
         });
         let failures = Arc::new(AtomicU32::new(0));
         let f = failures.clone();
@@ -338,15 +337,18 @@ impl Media {
                 Feed::PairsChanged => self.mixer.pairs_changed(),
                 Feed::InputsChanged => self.follow_input(&mut fed),
                 Feed::Mixer(event) => match event {
-                    MixerEvent::DevicesChanged => self.follow_input(&mut fed),
+                    MixerEvent::DevicesChanged => {
+                        mark();
+                        self.follow_input(&mut fed);
+                    }
                     MixerEvent::DefaultInputChanged { role, endpoint } => {
                         if let Some(input) = fed.as_mut().and_then(|pair| pair.input.as_mut()) {
                             input.input_changed(role, endpoint.as_deref());
                         }
                     }
-                    MixerEvent::EndpointUnavailable(endpoint) => {
+                    MixerEvent::EndpointState { endpoint, active } => {
                         if let Some(input) = fed.as_mut().and_then(|pair| pair.input.as_mut()) {
-                            input.endpoint_unavailable(&endpoint);
+                            input.endpoint_state_changed(&endpoint, active);
                         }
                     }
                 },
